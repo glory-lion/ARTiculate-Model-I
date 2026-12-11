@@ -1,0 +1,712 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createRoot } from 'react-dom/client'
+import * as XLSX from 'xlsx'
+import { supabase, supabaseAnonKey, supabaseConfigured, supabaseUrl, VIDEO_BUCKET } from './lib/supabaseClient'
+import './styles.css'
+
+const SESSION_STATUS_LABELS = { draft: 'Draft', completed: 'Completed' }
+const DEMO_RECORDINGS = [
+  { id: 'demo-recording-001', recording_code: 'TA-DEMO-001', expected_video_filename: '' },
+  { id: 'demo-recording-002', recording_code: 'TA-DEMO-002', expected_video_filename: '' },
+]
+
+function makeUuid() {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID()
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (character) => {
+    const random = Math.random() * 16 | 0
+    const value = character === 'x' ? random : (random & 0x3 | 0x8)
+    return value.toString(16)
+  })
+}
+
+function formatTime(seconds) {
+  if (!Number.isFinite(Number(seconds)) || Number(seconds) < 0) return '00:00'
+  const rounded = Math.floor(Number(seconds))
+  const minutes = Math.floor(rounded / 60)
+  const remainder = rounded % 60
+  const hours = Math.floor(minutes / 60)
+  const minutePart = hours > 0 ? minutes % 60 : minutes
+  return hours > 0
+    ? `${String(hours).padStart(2, '0')}:${String(minutePart).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`
+    : `${String(minutePart).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`
+}
+
+function safeFilename(value) {
+  return String(value || 'export').trim().replace(/[^a-z0-9._-]+/gi, '_').replace(/^_+|_+$/g, '') || 'export'
+}
+
+function downloadFile(filename, content, type) {
+  const blob = content instanceof Blob ? content : new Blob([content], { type })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = filename
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function csvEscape(value) {
+  const text = value === null || value === undefined ? '' : String(value)
+  return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+}
+
+function storageSafeName(value) {
+  return String(value || 'video').trim().replace(/[^a-z0-9._-]+/gi, '_').replace(/^_+|_+$/g, '') || 'video'
+}
+
+function getVideoDuration(file) {
+  return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file)
+    const video = document.createElement('video')
+    video.preload = 'metadata'
+    video.onloadedmetadata = () => {
+      const duration = Number.isFinite(video.duration) ? video.duration : null
+      URL.revokeObjectURL(objectUrl)
+      resolve(duration)
+    }
+    video.onerror = () => {
+      URL.revokeObjectURL(objectUrl)
+      resolve(null)
+    }
+    video.src = objectUrl
+  })
+}
+
+function encodeUploadMetadata(value) {
+  return btoa(unescape(encodeURIComponent(String(value))))
+}
+
+function tusRequest({ method, url, headers, body }) {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest()
+    request.open(method, url)
+    Object.entries(headers).forEach(([key, value]) => request.setRequestHeader(key, value))
+    request.onload = () => resolve(request)
+    request.onerror = () => reject(new Error('The video upload could not reach Supabase Storage.'))
+    request.onabort = () => reject(new Error('The video upload was cancelled.'))
+    request.send(body)
+  })
+}
+
+async function uploadToStorageWithProgress(file, storagePath, onProgress) {
+  const { data: sessionData, error: sessionError } = await supabase.auth.getSession()
+  if (sessionError) throw sessionError
+  const accessToken = sessionData.session?.access_token
+  if (!accessToken) throw new Error('Your sign-in session expired. Sign in again before uploading.')
+
+  if (file.size <= 6 * 1024 * 1024) {
+    const encodedPath = storagePath.split('/').map(encodeURIComponent).join('/')
+    return new Promise((resolve, reject) => {
+      const request = new XMLHttpRequest()
+      request.open('POST', `${supabaseUrl}/storage/v1/object/${VIDEO_BUCKET}/${encodedPath}?upsert=false`)
+      request.setRequestHeader('Authorization', `Bearer ${accessToken}`)
+      request.setRequestHeader('apikey', supabaseAnonKey)
+      request.setRequestHeader('Content-Type', file.type || 'application/octet-stream')
+      request.upload.onprogress = (event) => {
+        if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100))
+      }
+      request.onload = () => {
+        if (request.status >= 200 && request.status < 300) {
+          onProgress(100)
+          resolve()
+        } else {
+          let message = `Video upload failed (${request.status}).`
+          try { message = JSON.parse(request.responseText)?.message || message } catch { /* keep fallback */ }
+          reject(new Error(message))
+        }
+      }
+      request.onerror = () => reject(new Error('The video upload could not reach Supabase Storage.'))
+      request.onabort = () => reject(new Error('The video upload was cancelled.'))
+      request.send(file)
+    })
+  }
+
+  const createResponse = await tusRequest({
+    method: 'POST',
+    url: `${supabaseUrl}/storage/v1/upload/resumable`,
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      apikey: supabaseAnonKey,
+      'Tus-Resumable': '1.0.0',
+      'Upload-Length': String(file.size),
+      'Upload-Metadata': [`bucketName ${encodeUploadMetadata(VIDEO_BUCKET)}`, `objectName ${encodeUploadMetadata(storagePath)}`, `contentType ${encodeUploadMetadata(file.type || 'application/octet-stream')}`, `cacheControl ${encodeUploadMetadata('3600')}`].join(','),
+      'X-Upsert': 'false',
+    },
+  })
+  if (createResponse.status < 200 || createResponse.status >= 300) throw new Error(`Resumable upload could not start (${createResponse.status}).`)
+  const uploadLocation = createResponse.getResponseHeader('Location')
+  if (!uploadLocation) throw new Error('Supabase did not return a resumable upload URL.')
+  const uploadUrl = uploadLocation.startsWith('http') ? uploadLocation : `${supabaseUrl}${uploadLocation}`
+  const chunkSize = 8 * 1024 * 1024
+  let offset = 0
+  while (offset < file.size) {
+    const chunk = file.slice(offset, Math.min(offset + chunkSize, file.size))
+    const response = await tusRequest({
+      method: 'PATCH',
+      url: uploadUrl,
+      headers: { Authorization: `Bearer ${accessToken}`, apikey: supabaseAnonKey, 'Tus-Resumable': '1.0.0', 'Upload-Offset': String(offset), 'Content-Type': 'application/offset+octet-stream' },
+      body: chunk,
+    })
+    if (response.status < 200 || response.status >= 300) throw new Error(`Video chunk upload failed (${response.status}).`)
+    offset = Number(response.getResponseHeader('Upload-Offset'))
+    if (!Number.isFinite(offset)) throw new Error('Supabase returned an invalid upload offset.')
+    onProgress(Math.round((offset / file.size) * 100))
+  }
+}
+
+function sortNotes(notes = []) {
+  return [...notes].sort((a, b) => Number(a.timestampSeconds) - Number(b.timestampSeconds) || String(a.id).localeCompare(String(b.id)))
+}
+
+function notifyError(error) {
+  return error?.message || 'Something went wrong. Please try again.'
+}
+
+function sessionKey(recordingId, facilitatorId) {
+  return `${recordingId}::${facilitatorId}`
+}
+
+function emptySession(recording, facilitatorId) {
+  return {
+    id: makeUuid(),
+    recordingId: recording.id,
+    recordingCode: recording.recording_code,
+    facilitatorId,
+    status: 'draft',
+    videoFilename: '',
+    notes: [],
+    createdAt: null,
+    serverUpdatedAt: null,
+  }
+}
+
+function mapRemoteSession(row, recording, noteRows, facilitatorId) {
+  return {
+    id: row.id,
+    recordingId: row.recording_id,
+    recordingCode: recording?.recording_code || row.recording_id,
+    facilitatorId: row.facilitator_id || facilitatorId,
+    status: row.status,
+    videoFilename: row.video_filename || '',
+    notes: sortNotes((noteRows || []).map((note) => ({ id: note.id, timestampSeconds: Number(note.timestamp_seconds), text: note.note_text || '', createdAt: note.created_at, updatedAt: note.updated_at }))),
+    createdAt: row.created_at,
+    serverUpdatedAt: row.updated_at,
+  }
+}
+
+function buildWorkbook(sourceSessions) {
+  const sessions = sourceSessions.map((session) => ({
+    'Recording ID': session.recordingCode,
+    'Facilitator ID': session.facilitatorLabel || session.facilitatorId,
+    'Session status': SESSION_STATUS_LABELS[session.status] || session.status,
+    'Video filename': session.videoFilename || '',
+    'Number of notes': session.notes.length,
+    'Created at': session.createdAt || '',
+    'Updated at': session.serverUpdatedAt || '',
+  }))
+  const notes = sourceSessions.flatMap((session) => sortNotes(session.notes).map((note) => ({
+    'Recording ID': session.recordingCode,
+    'Facilitator ID': session.facilitatorLabel || session.facilitatorId,
+    'Session status': SESSION_STATUS_LABELS[session.status] || session.status,
+    'Note ID': note.id,
+    'Timestamp (seconds)': Number(note.timestampSeconds),
+    Timestamp: formatTime(note.timestampSeconds),
+    'Original note text': note.text || '',
+    'Video filename': session.videoFilename || '',
+    'Created at': note.createdAt || '',
+    'Updated at': note.updatedAt || '',
+  })))
+  const counts = {}
+  sourceSessions.forEach((session) => {
+    const key = `${session.recordingCode}::${session.facilitatorLabel || session.facilitatorId}`
+    counts[key] = { recording: session.recordingCode, facilitator: session.facilitatorLabel || session.facilitatorId, count: 0 }
+  })
+  notes.forEach((note) => {
+    const key = `${note['Recording ID']}::${note['Facilitator ID']}`
+    if (counts[key]) counts[key].count += 1
+  })
+  const summary = [
+    ['Metric', 'Value'],
+    ['Number of recordings', new Set(sourceSessions.map((session) => session.recordingCode)).size],
+    ['Number of facilitators', new Set(sourceSessions.map((session) => session.facilitatorLabel || session.facilitatorId)).size],
+    ['Number of sessions', sourceSessions.length],
+    ['Number of notes', notes.length],
+    [],
+    ['Note counts by recording and facilitator'],
+    ['Recording ID', 'Facilitator ID', 'Note count'],
+    ...Object.values(counts).map((item) => [item.recording, item.facilitator, item.count]),
+  ]
+
+  const workbook = XLSX.utils.book_new()
+  const notesSheet = XLSX.utils.json_to_sheet(notes)
+  // Keep note text as explicit string cells, including values beginning with =, +, - or @.
+  notes.forEach((note, index) => {
+    const cell = notesSheet[`G${index + 2}`]
+    if (cell) {
+      cell.t = 's'
+      cell.v = String(note['Original note text'] || '')
+      delete cell.f
+    }
+  })
+  XLSX.utils.book_append_sheet(workbook, notesSheet, 'Notes')
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(sessions), 'Sessions')
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(summary), 'Summary')
+  return workbook
+}
+
+function SetupScreen({ onPreview }) {
+  return <div className="auth-shell"><div className="auth-card setup-card"><div className="brand-lockup auth-brand"><div className="brand-mark">A<span>·</span></div><div><div className="brand-name">ARTiculate</div><div className="brand-subtitle">Trusted Advisor annotations</div></div></div><div className="section-kicker">SHARED WORKSPACE SETUP</div><h1>Connect the research workspace.</h1><p className="auth-copy">This build includes Supabase authentication, database saving, role-based access and the researcher dashboard, but no project credentials are configured in this environment yet.</p><div className="setup-status"><span className="status-dot" /> Shared saving is not active</div><div className="setup-list"><div><strong>Included in this build</strong><span>Authenticated facilitator flow, RLS migration, researcher dashboard and Excel export.</span></div><div><strong>Still required</strong><span>Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY, apply the migration, then provision accounts and assignments.</span></div></div><button className="button button-primary auth-submit" type="button" onClick={onPreview}>Preview facilitator workflow locally <span>↗</span></button><p className="auth-footnote">Preview mode uses browser memory/local storage only. It is not a shared or authenticated session.</p></div></div>
+}
+
+function AuthScreen({ onSignIn, error, loading }) {
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  return <div className="auth-shell"><form className="auth-card" onSubmit={(event) => { event.preventDefault(); onSignIn(email, password) }}><div className="brand-lockup auth-brand"><div className="brand-mark">A<span>·</span></div><div><div className="brand-name">ARTiculate</div><div className="brand-subtitle">Trusted Advisor annotations</div></div></div><div className="section-kicker">SECURE SIGN IN</div><h1>Welcome back.</h1><p className="auth-copy">Sign in with your approved facilitator or researcher account to access the shared workspace.</p>{error && <div className="auth-error" role="alert">{error}</div>}<label className="auth-field">Email<input type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="username" required /></label><label className="auth-field">Password<input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" required /></label><button className="button button-primary auth-submit" type="submit" disabled={loading}>{loading ? 'Signing in…' : 'Sign in'} <span>↗</span></button><p className="auth-footnote">Accounts are provisioned by the research team. There is no public sign-up from this interface.</p></form></div>
+}
+
+function App() {
+  const [previewMode, setPreviewMode] = useState(false)
+  const [auth, setAuth] = useState({ loading: supabaseConfigured, user: null, profile: null, error: '' })
+
+  useEffect(() => {
+    if (!supabaseConfigured) {
+      setAuth({ loading: false, user: null, profile: null, error: '' })
+      return undefined
+    }
+    let mounted = true
+    async function resolveUser(user) {
+      if (!user) {
+        if (mounted) setAuth({ loading: false, user: null, profile: null, error: '' })
+        return
+      }
+      const { data: profile, error } = await supabase.from('profiles').select('id,email,display_name,role').eq('id', user.id).single()
+      if (mounted) setAuth({ loading: false, user, profile: error ? null : profile, error: error ? 'Your account is authenticated but has no approved profile or role.' : '' })
+    }
+    supabase.auth.getSession().then(({ data }) => resolveUser(data.session?.user || null))
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => resolveUser(session?.user || null))
+    return () => { mounted = false; listener.subscription.unsubscribe() }
+  }, [])
+
+  async function signIn(email, password) {
+    setAuth((current) => ({ ...current, loading: true, error: '' }))
+    const { error } = await supabase.auth.signInWithPassword({ email, password })
+    if (error) setAuth((current) => ({ ...current, loading: false, error: error.message }))
+  }
+
+  async function signOut() {
+    if (supabase) await supabase.auth.signOut()
+    setPreviewMode(false)
+  }
+
+  if (!supabaseConfigured && !previewMode) return <SetupScreen onPreview={() => setPreviewMode(true)} />
+  if (auth.loading && !previewMode) return <div className="auth-shell"><div className="auth-card auth-loading">Checking access…</div></div>
+  if (!previewMode && !auth.user) return <AuthScreen onSignIn={signIn} error={auth.error} loading={auth.loading} />
+  if (!previewMode && !auth.profile) return <div className="auth-shell"><div className="auth-card"><div className="section-kicker">ACCESS REVIEW</div><h1>Account not approved.</h1><p className="auth-copy">{auth.error || 'Ask the research team to provision a profile before using this workspace.'}</p><button className="button button-secondary" type="button" onClick={signOut}>Sign out</button></div></div>
+
+  const user = previewMode ? { id: 'preview-facilitator', email: 'preview.facilitator@example.test' } : auth.user
+  const profile = previewMode ? { display_name: 'Preview facilitator', role: 'facilitator', email: user.email } : auth.profile
+  return <AppShell user={user} profile={profile} previewMode={previewMode} onSignOut={signOut} />
+}
+
+function AppShell({ user, profile, previewMode, onSignOut }) {
+  const [page, setPage] = useState('annotate')
+  const isResearcher = profile.role === 'researcher'
+  return <div className="app-shell"><header className="topbar"><div className="brand-lockup"><div className="brand-mark">A<span>·</span></div><div><div className="brand-name">ARTiculate</div><div className="brand-subtitle">Trusted Advisor annotations</div></div></div><nav className="topnav" aria-label="Primary navigation"><button className={page === 'annotate' ? 'nav-item active' : 'nav-item'} onClick={() => setPage('annotate')}>Annotate</button>{isResearcher && <button className={page === 'research' ? 'nav-item active' : 'nav-item'} onClick={() => setPage('research')}>Researcher dashboard</button>}</nav><div className="topbar-account"><span className="account-name">{profile.display_name || profile.email || user.email}</span><span className="role-pill">{previewMode ? 'Preview' : profile.role}</span><button className="logout-button" type="button" onClick={onSignOut}>{previewMode ? 'Exit preview' : 'Sign out'}</button></div></header><main className="page-shell">{previewMode && <div className="preview-alert" role="status"><span className="alert-icon">!</span>Preview mode: notes are not shared or authenticated. Configure Supabase before using real annotation data.</div>}{page === 'research' && isResearcher ? <ResearcherDashboard /> : <FacilitatorPage user={user} profile={profile} previewMode={previewMode} />}</main></div>
+}
+
+function FacilitatorPage({ user, profile, previewMode }) {
+  const [recordings, setRecordings] = useState([])
+  const [selectedRecordingId, setSelectedRecordingId] = useState('')
+  const [session, setSession] = useState(null)
+  const [videoUrl, setVideoUrl] = useState(null)
+  const [videoFileName, setVideoFileName] = useState('')
+  const [videoIsRemote, setVideoIsRemote] = useState(false)
+  const [playbackError, setPlaybackError] = useState('')
+  const [loadingRecordings, setLoadingRecordings] = useState(true)
+  const [loadingSession, setLoadingSession] = useState(false)
+  const [loadingVideo, setLoadingVideo] = useState(false)
+  const [saveState, setSaveState] = useState('idle')
+  const [saveError, setSaveError] = useState('')
+  const [toast, setToast] = useState(null)
+  const [pendingRecordingId, setPendingRecordingId] = useState('')
+  const [switchDialogOpen, setSwitchDialogOpen] = useState(false)
+
+  const notify = useCallback((message, tone = 'info') => {
+    setToast({ message, tone })
+    window.setTimeout(() => setToast(null), 4200)
+  }, [])
+
+  useEffect(() => () => { if (videoUrl && !videoIsRemote) URL.revokeObjectURL(videoUrl) }, [videoUrl, videoIsRemote])
+
+  useEffect(() => {
+    let mounted = true
+    async function loadRecordings() {
+      setLoadingRecordings(true)
+      if (previewMode) {
+        if (mounted) { setRecordings(DEMO_RECORDINGS); setLoadingRecordings(false) }
+        return
+      }
+      const { data, error } = await supabase.from('recordings').select('id,recording_code,display_name,storage_path,original_filename,video_duration_seconds,video_status,upload_error').eq('video_status', 'ready').order('recording_code')
+      if (mounted) {
+        if (error) setSaveError(error.message)
+        setRecordings(data || [])
+        setLoadingRecordings(false)
+      }
+    }
+    loadRecordings()
+    return () => { mounted = false }
+  }, [previewMode])
+
+  const selectedRecording = recordings.find((recording) => recording.id === selectedRecordingId)
+  const hasUnsavedChanges = ['unsaved', 'error', 'conflict'].includes(saveState)
+
+  function clearVideo() {
+    setVideoUrl((current) => { if (current && !videoIsRemote) URL.revokeObjectURL(current); return null })
+    setVideoFileName('')
+    setVideoIsRemote(false)
+    setPlaybackError('')
+  }
+
+  async function loadSignedVideo(recording) {
+    if (previewMode || !recording?.storage_path) return false
+    setLoadingVideo(true)
+    setPlaybackError('')
+    const { data, error } = await supabase.storage.from(VIDEO_BUCKET).createSignedUrl(recording.storage_path, 3600)
+    setLoadingVideo(false)
+    if (error || !data?.signedUrl) {
+      setPlaybackError(error?.message || 'The private video could not be opened.')
+      return false
+    }
+    setVideoUrl(data.signedUrl)
+    setVideoIsRemote(true)
+    setVideoFileName(recording.original_filename || '')
+    return true
+  }
+
+  async function openSession(recordingId = selectedRecordingId) {
+    const recording = recordings.find((item) => item.id === recordingId)
+    if (!recording) return false
+    setSelectedRecordingId(recordingId)
+    setLoadingSession(true)
+    setSaveError('')
+    setSession(null)
+    clearVideo()
+    let loadedSession = null
+    if (previewMode) {
+      const raw = window.localStorage.getItem(`articulate-preview-session-${recording.id}`)
+      loadedSession = raw ? JSON.parse(raw) : null
+      const next = loadedSession || emptySession(recording, user.id)
+      if (!next.videoFilename) next.videoFilename = recording.original_filename || ''
+      setSession(next)
+      setVideoFileName(next.videoFilename || '')
+      setSaveState(loadedSession ? 'saved' : 'idle')
+      setLoadingSession(false)
+      return true
+    }
+    const { data: sessionRow, error: sessionError } = await supabase.from('annotation_sessions').select('*').eq('recording_id', recording.id).eq('facilitator_id', user.id).maybeSingle()
+    if (sessionError) {
+      setSaveError(sessionError.message)
+      setLoadingSession(false)
+      return false
+    }
+    if (!sessionRow) {
+      loadedSession = { ...emptySession(recording, user.id), videoFilename: recording.original_filename || '' }
+    } else {
+      const { data: noteRows, error: noteError } = await supabase.from('notes').select('id,timestamp_seconds,note_text,created_at,updated_at').eq('session_id', sessionRow.id).order('timestamp_seconds').order('created_at')
+      if (noteError) {
+        setSaveError(noteError.message)
+        setLoadingSession(false)
+        return false
+      }
+      loadedSession = mapRemoteSession(sessionRow, recording, noteRows, user.id)
+      if (!loadedSession.videoFilename) loadedSession.videoFilename = recording.original_filename || ''
+    }
+    setSession(loadedSession)
+    setVideoFileName(recording.original_filename || loadedSession.videoFilename || '')
+    setSaveState(sessionRow ? 'saved' : 'idle')
+    await loadSignedVideo(recording)
+    setLoadingSession(false)
+    return true
+  }
+
+  function requestRecordingChange(nextId) {
+    if (!nextId || nextId === selectedRecordingId) return
+    if (session && hasUnsavedChanges) {
+      setPendingRecordingId(nextId)
+      setSwitchDialogOpen(true)
+      return
+    }
+    openSession(nextId)
+  }
+
+  function updateSession(updater) {
+    setSession((current) => current ? updater(current) : current)
+    setSaveState((current) => current === 'saving' ? current : 'unsaved')
+    setSaveError('')
+  }
+
+  function handleVideoFile(event) {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file || !session) return
+    const nextUrl = URL.createObjectURL(file)
+    setVideoUrl((current) => { if (current && !videoIsRemote) URL.revokeObjectURL(current); return nextUrl })
+    setVideoFileName(file.name)
+    setVideoIsRemote(false)
+    setPlaybackError('')
+    updateSession((current) => ({ ...current, videoFilename: file.name }))
+    notify(`Loaded ${file.name}. The video stays local to this browser.`)
+  }
+
+  function addNote(note) { updateSession((current) => ({ ...current, notes: [...current.notes, note] })) }
+  function updateNote(noteId, text) { updateSession((current) => ({ ...current, notes: current.notes.map((note) => note.id === noteId ? { ...note, text } : note) })) }
+  function deleteNote(noteId) { updateSession((current) => ({ ...current, notes: current.notes.filter((note) => note.id !== noteId) })); notify('Observation deleted.') }
+  function updateStatus(status) { updateSession((current) => ({ ...current, status })) }
+
+  async function saveSession() {
+    if (!session || saveState === 'saving') return false
+    setSaveState('saving')
+    setSaveError('')
+    if (previewMode) {
+      window.localStorage.setItem(`articulate-preview-session-${session.recordingId}`, JSON.stringify(session))
+      setSaveState('saved')
+      notify('Saved in local preview mode. This is not shared.')
+      return true
+    }
+    try {
+      if (session.serverUpdatedAt) {
+        const { data: latest, error: latestError } = await supabase.from('annotation_sessions').select('updated_at').eq('id', session.id).maybeSingle()
+        if (latestError) throw latestError
+        if (latest?.updated_at && latest.updated_at !== session.serverUpdatedAt) {
+          setSaveState('conflict')
+          setSaveError('This session changed in another browser. Reload it before saving so no notes are silently overwritten.')
+          return false
+        }
+      }
+      const { data: saved, error: sessionError } = await supabase.from('annotation_sessions').upsert({ id: session.id, recording_id: session.recordingId, facilitator_id: user.id, status: session.status, video_filename: session.videoFilename || null }, { onConflict: 'id' }).select('id,created_at,updated_at').single()
+      if (sessionError) throw sessionError
+      const { data: existingNotes, error: existingError } = await supabase.from('notes').select('id').eq('session_id', session.id)
+      if (existingError) throw existingError
+      const currentIds = new Set(session.notes.map((note) => note.id))
+      const removedIds = (existingNotes || []).map((note) => note.id).filter((id) => !currentIds.has(id))
+      if (removedIds.length) {
+        const { error } = await supabase.from('notes').delete().in('id', removedIds)
+        if (error) throw error
+      }
+      if (session.notes.length) {
+        const { error } = await supabase.from('notes').upsert(session.notes.map((note) => ({ id: note.id, session_id: saved.id, timestamp_seconds: Number(note.timestampSeconds), note_text: note.text || '' })), { onConflict: 'id' })
+        if (error) throw error
+      }
+      setSession((current) => ({ ...current, id: saved.id, createdAt: saved.created_at, serverUpdatedAt: saved.updated_at }))
+      setSaveState('saved')
+      notify('Saved to the shared database.')
+      return true
+    } catch (error) {
+      setSaveState('error')
+      setSaveError(notifyError(error))
+      notify(`Save failed: ${notifyError(error)}`, 'error')
+      return false
+    }
+  }
+
+  async function confirmSwitch(saveFirst) {
+    if (saveFirst && !(await saveSession())) return
+    const nextId = pendingRecordingId
+    setSwitchDialogOpen(false)
+    setPendingRecordingId('')
+    await openSession(nextId)
+  }
+
+  async function retryPlayback() {
+    if (previewMode) {
+      setPlaybackError('This local video could not be played. Select a different file.')
+      return false
+    }
+    return loadSignedVideo(selectedRecording)
+  }
+
+  return <><section className="page-intro"><div><div className="eyebrow">FACILITATOR WORKSPACE <span className="eyebrow-line" /></div><h1>Watch closely.<br /><em>Write what you notice.</em></h1><p className="intro-copy">Review the interaction independently, capture the moments that stand out, and preserve your observations for later research analysis.</p></div><div className="intro-note"><div className="note-label">INDEPENDENT ANNOTATION</div><p>Record any observations you consider relevant to the interaction. No predefined signals, examples, model suggestions or automatic scores appear here.</p></div></section><section className="session-card recording-picker-card"><div className="session-card-top"><div><div className="section-kicker">ASSIGNED RECORDING</div><h2>Choose a recording to annotate</h2></div><div className="signed-in-meta">Signed in as <strong>{profile.display_name || profile.email || user.email}</strong></div></div><div className="recording-picker-row"><label className="field-label">Recording<select value={selectedRecordingId} onChange={(event) => requestRecordingChange(event.target.value)} disabled={loadingRecordings || loadingSession}><option value="">{loadingRecordings ? 'Loading assigned recordings…' : recordings.length ? 'Select a recording' : 'No recordings assigned'}</option>{recordings.map((recording) => <option key={recording.id} value={recording.id}>{recording.recording_code}{recording.display_name ? ` — ${recording.display_name}` : ''}</option>)}</select></label><button className="button button-primary session-submit" type="button" onClick={() => openSession()} disabled={!selectedRecording || loadingSession}>{loadingSession ? 'Opening…' : session ? 'Reload session' : 'Open session'} <span>↗</span></button></div>{!previewMode && !loadingRecordings && !recordings.length && <p className="setup-inline-note">No ready recordings are assigned to this account yet. A researcher must upload a video and add an assignment in Supabase.</p>}</section>{!session ? <section className="empty-workspace"><div className="empty-number">01</div><div><h2>Choose an assigned recording to begin</h2><p>Your session and notes are private to your authenticated facilitator account. Other facilitators’ notes never appear here.</p></div><div className="empty-next">Select a Recording above <span>↗</span></div></section> : <AnnotationWorkspace session={session} videoUrl={videoUrl} videoFileName={videoFileName} videoIsRemote={videoIsRemote} playbackError={playbackError} loadingVideo={loadingVideo} onRetryPlayback={retryPlayback} handleVideoFile={previewMode ? handleVideoFile : null} addNote={addNote} updateNote={updateNote} deleteNote={deleteNote} updateStatus={updateStatus} onSave={saveSession} saveState={saveState} saveError={saveError} previewMode={previewMode} notify={notify} />}{switchDialogOpen && <SwitchDialog onSave={() => confirmSwitch(true)} onDiscard={() => confirmSwitch(false)} onCancel={() => { setSwitchDialogOpen(false); setPendingRecordingId('') }} />}{toast && <div className={`toast toast-${toast.tone}`} role="status" aria-live="polite">{toast.message}</div>}</>
+}
+
+function AnnotationWorkspace({ session, videoUrl, videoFileName, videoIsRemote, playbackError, loadingVideo, onRetryPlayback, handleVideoFile, addNote, updateNote, deleteNote, updateStatus, onSave, saveState, saveError, previewMode, notify }) {
+  const videoRef = useRef(null)
+  const composerRef = useRef(null)
+  const [currentTime, setCurrentTime] = useState(0)
+  const [duration, setDuration] = useState(0)
+  const [draft, setDraft] = useState(null)
+  const notes = sortNotes(session.notes)
+
+  useEffect(() => { setCurrentTime(0); setDuration(0) }, [videoUrl])
+  useEffect(() => { if (draft) window.requestAnimationFrame(() => composerRef.current?.focus()) }, [draft])
+
+  function captureNote() {
+    const seconds = videoRef.current?.currentTime
+    if (!videoRef.current || !Number.isFinite(seconds)) { notify('Open a playable video before capturing a timestamp.', 'error'); return }
+    setDraft({ id: makeUuid(), timestampSeconds: Math.round(seconds * 100) / 100, text: '' })
+  }
+  function saveDraft() {
+    if (!draft?.text.trim()) { notify('Add an observation before saving the note.', 'error'); composerRef.current?.focus(); return }
+    addNote({ ...draft })
+    setDraft(null)
+    notify(`Observation added at ${formatTime(draft.timestampSeconds)}. Save the session when ready.`)
+  }
+  function seekTo(seconds) { if (videoRef.current) { videoRef.current.currentTime = seconds; videoRef.current.focus(); setCurrentTime(seconds) } }
+
+  return <div className="annotation-layout"><VideoPanel session={session} videoUrl={videoUrl} videoFileName={videoFileName} videoIsRemote={videoIsRemote} playbackError={playbackError} loadingVideo={loadingVideo} onRetryPlayback={onRetryPlayback} handleVideoFile={handleVideoFile} videoRef={videoRef} currentTime={currentTime} duration={duration} onTimeUpdate={setCurrentTime} onDuration={setDuration} previewMode={previewMode} /><section className="annotation-column notes-column" aria-label="Facilitator free-text observations"><div className="annotation-toolbar notes-toolbar"><div><div className="section-kicker">FREE-TEXT NOTES</div><h2>Facilitator observations</h2><p className="toolbar-copy">Describe what you notice without selecting a predefined label.</p></div><div className="toolbar-actions"><label className="session-status-control">Session status<select value={session.status} onChange={(event) => updateStatus(event.target.value)} aria-label="Session status"><option value="draft">Draft</option><option value="completed">Completed</option></select></label><SaveStateBadge state={saveState} /></div></div><div className="guidance-strip"><span className="guidance-icon">i</span><span>Record any observations you consider relevant to the interaction. Notes are preserved as written for later analysis.</span></div><div className="note-action-row"><div><strong>{notes.length} observation{notes.length === 1 ? '' : 's'}</strong><span>Sorted by timestamp · multiple notes may share a timestamp</span></div><button className="button button-primary" type="button" onClick={captureNote} disabled={!videoUrl || loadingVideo}>Add note at current time <span>◷</span></button></div>{draft && <NoteComposer draft={draft} setDraft={setDraft} composerRef={composerRef} onCancel={() => setDraft(null)} onSave={saveDraft} />}{notes.length ? <div className="notes-list">{notes.map((note) => <NoteCard key={note.id} note={note} updateNote={updateNote} deleteNote={deleteNote} seekTo={seekTo} />)}</div> : <div className="no-results notes-empty"><div className="empty-number">∴</div><h3>No observations yet</h3><p>Start the video, pause when something stands out, then capture the current time and write what you noticed.</p></div>}<SavePanel onSave={onSave} saveState={saveState} saveError={saveError} previewMode={previewMode} noteCount={notes.length} /></section></div>
+}
+
+function SwitchDialog({ onSave, onDiscard, onCancel }) {
+  return <div className="modal-backdrop" role="presentation"><section className="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="switch-dialog-title"><div className="section-kicker">UNSAVED CHANGES</div><h2 id="switch-dialog-title">Save before switching?</h2><p>Your current notes have not been saved. Choose whether to save them before opening the other recording.</p><div className="confirm-actions"><button className="button button-secondary" type="button" onClick={onCancel}>Cancel</button><button className="button button-secondary" type="button" onClick={onDiscard}>Discard changes</button><button className="button button-primary" type="button" onClick={onSave}>Save and switch</button></div></section></div>
+}
+
+function SaveStateBadge({ state }) {
+  const labels = { idle: 'Not saved yet', unsaved: 'Unsaved changes', saving: 'Saving…', saved: 'Saved', error: 'Save failed', conflict: 'Conflict detected' }
+  return <span className={`save-state save-state-${state}`}><span className="save-state-dot" />{labels[state] || labels.idle}</span>
+}
+
+function VideoPanel({ session, videoUrl, videoFileName, videoIsRemote, playbackError, loadingVideo, onRetryPlayback, handleVideoFile, videoRef, currentTime, duration, onTimeUpdate, onDuration, previewMode }) {
+  const fileInputRef = useRef(null)
+  return <aside className="video-panel"><div className="video-panel-heading"><div><div className="section-kicker">RECORDING</div><h2>{session.recordingCode}</h2></div><span className="local-pill">{videoIsRemote ? 'Private playback' : 'Local preview'}</span></div><div className="video-frame">{videoUrl ? <video ref={videoRef} src={videoUrl} controls onError={playbackError ? undefined : onRetryPlayback} onTimeUpdate={(event) => onTimeUpdate(event.currentTarget.currentTime)} onLoadedMetadata={(event) => onDuration(event.currentTarget.duration)} aria-label={`Video for ${session.recordingCode}`} /> : <div className="video-placeholder"><div className="play-glyph">{loadingVideo ? '…' : '▶'}</div><strong>{loadingVideo ? 'Opening private video…' : 'Video unavailable'}</strong><span>{loadingVideo ? 'Refreshing secure playback access.' : 'The researcher may need to finish the upload or restore access.'}</span></div>}</div><div className="video-time-row"><span className="time-current">{formatTime(currentTime)}</span><span className="time-divider">/</span><span>{formatTime(duration)}</span><span className="time-help">Use the native player controls to play, pause and seek</span></div>{playbackError && <div className="playback-error" role="alert"><strong>Playback unavailable.</strong><span>{playbackError}</span><button className="text-button" type="button" onClick={onRetryPlayback}>Retry playback</button></div>}{handleVideoFile && <><input ref={fileInputRef} className="visually-hidden" type="file" accept="video/*" onChange={handleVideoFile} /><button className="button button-secondary select-video-button" type="button" onClick={() => fileInputRef.current?.click()}><span className="button-icon">＋</span>{videoUrl ? 'Replace local video' : 'Select local video'}</button></>}<div className="filename-block"><span className="file-icon">▧</span><div><span className="file-label">Original filename</span><strong>{videoFileName || session.videoFilename || 'Not available'}</strong></div></div>{!videoIsRemote && !videoUrl && session.videoFilename && <div className="video-reselect-note"><strong>Select this file again after refresh.</strong><span>A matching filename does not prove it is the correct recording.</span></div>}<div className="video-evidence-note"><span className="evidence-dot" />{previewMode ? 'This preview keeps video local.' : 'Private video playback uses a short-lived signed URL. The file is not stored in the browser.'}</div><div className="video-session-meta"><span>Recording</span><strong>{session.recordingCode}</strong><span>Facilitator</span><strong>{session.facilitatorId}</strong><span>Status</span><strong>{SESSION_STATUS_LABELS[session.status]}</strong></div></aside>
+}
+
+function NoteComposer({ draft, setDraft, composerRef, onCancel, onSave }) {
+  return <section className="note-composer" aria-label="New observation"><div className="composer-heading"><div><div className="section-kicker">NEW OBSERVATION</div><h3>What did you notice?</h3></div><span className="captured-time">{formatTime(draft.timestampSeconds)}</span></div><textarea ref={composerRef} value={draft.text} onChange={(event) => setDraft((current) => ({ ...current, text: event.target.value }))} placeholder="Write the observation in your own words…" rows="4" /><div className="composer-footer"><span>Captured at {formatTime(draft.timestampSeconds)} · editable after saving</span><div><button className="button button-secondary" type="button" onClick={onCancel}>Cancel</button><button className="button button-primary" type="button" onClick={onSave}>Add note <span>↗</span></button></div></div></section>
+}
+
+function NoteCard({ note, updateNote, deleteNote, seekTo }) {
+  return <article className="note-card"><div className="note-card-top"><button className="timestamp-link" type="button" onClick={() => seekTo(Number(note.timestampSeconds))} title={`Seek to ${formatTime(Number(note.timestampSeconds))}`}><span>◷</span>{formatTime(Number(note.timestampSeconds))}</button><span className="note-id">{note.id}</span><button className="delete-note" type="button" onClick={() => deleteNote(note.id)}>Delete</button></div><label className="note-edit-label"><span className="visually-hidden">Observation at {formatTime(Number(note.timestampSeconds))}</span><textarea value={note.text} onChange={(event) => updateNote(note.id, event.target.value)} rows="3" /></label></article>
+}
+
+function SavePanel({ onSave, saveState, saveError, previewMode, noteCount }) {
+  const disabled = saveState === 'saving'
+  return <section className="save-panel"><div><div className="section-kicker">{previewMode ? 'LOCAL PREVIEW' : 'SHARED DATABASE'}</div><h2>{previewMode ? 'Save a local preview' : 'Save this session'}</h2><p>{previewMode ? 'This preview stores data only in this browser. Configure Supabase before collecting real annotations.' : 'Save confirms the current notes, status and filename reference to the shared database.'}</p>{saveError && <div className="save-error" role="alert">{saveError}</div>}</div><div className="save-panel-actions"><span>{noteCount} note{noteCount === 1 ? '' : 's'} ready</span><button className="button button-primary" type="button" onClick={onSave} disabled={disabled}>{disabled ? 'Saving…' : 'Save session'} <span>↗</span></button></div></section>
+}
+
+function ResearcherDashboard() {
+  const [sessions, setSessions] = useState([])
+  const [recordings, setRecordings] = useState([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [recordingFilter, setRecordingFilter] = useState('')
+  const [facilitatorFilter, setFacilitatorFilter] = useState('')
+  const [statusFilter, setStatusFilter] = useState('all')
+  const [toast, setToast] = useState(null)
+
+  const notify = useCallback((message, tone = 'info') => { setToast({ message, tone }); window.setTimeout(() => setToast(null), 4200) }, [])
+
+  async function loadData() {
+    setLoading(true)
+    setError('')
+    const [sessionResult, noteResult, recordingResult, profileResult] = await Promise.all([
+      supabase.from('annotation_sessions').select('id,recording_id,facilitator_id,status,video_filename,created_at,updated_at').order('updated_at', { ascending: false }),
+      supabase.from('notes').select('id,session_id,timestamp_seconds,note_text,created_at,updated_at').order('timestamp_seconds').order('created_at'),
+      supabase.from('recordings').select('id,recording_code,display_name,storage_path,original_filename,uploaded_at,video_duration_seconds,video_status,upload_error').order('recording_code'),
+      supabase.from('profiles').select('id,email,display_name'),
+    ])
+    const failure = sessionResult.error || noteResult.error || recordingResult.error || profileResult.error
+    if (failure) { setError(failure.message); setLoading(false); return }
+    setRecordings(recordingResult.data || [])
+    const recordingsById = Object.fromEntries((recordingResult.data || []).map((recording) => [recording.id, recording]))
+    const profilesById = Object.fromEntries((profileResult.data || []).map((profile) => [profile.id, profile]))
+    const notesBySession = {}
+    ;(noteResult.data || []).forEach((note) => { notesBySession[note.session_id] = [...(notesBySession[note.session_id] || []), { id: note.id, timestampSeconds: Number(note.timestamp_seconds), text: note.note_text || '', createdAt: note.created_at, updatedAt: note.updated_at }] })
+    setSessions((sessionResult.data || []).map((row) => ({ id: row.id, recordingId: row.recording_id, recordingCode: recordingsById[row.recording_id]?.recording_code || row.recording_id, facilitatorId: row.facilitator_id, facilitatorLabel: profilesById[row.facilitator_id]?.display_name || profilesById[row.facilitator_id]?.email || row.facilitator_id, status: row.status, videoFilename: row.video_filename || recordingsById[row.recording_id]?.original_filename || '', notes: sortNotes(notesBySession[row.id] || []), createdAt: row.created_at, serverUpdatedAt: row.updated_at })))
+    setLoading(false)
+  }
+
+  useEffect(() => { loadData() }, [])
+
+  const facilitatorOptions = [...new Map(sessions.map((session) => [session.facilitatorId, session.facilitatorLabel])).entries()]
+  const filteredSessions = sessions.filter((session) => {
+    const recordingMatches = !recordingFilter.trim() || session.recordingCode.toLowerCase().includes(recordingFilter.trim().toLowerCase())
+    const facilitatorMatches = !facilitatorFilter || session.facilitatorId === facilitatorFilter
+    const statusMatches = statusFilter === 'all' || session.status === statusFilter
+    return recordingMatches && facilitatorMatches && statusMatches
+  })
+  const sameRecordingCounts = filteredSessions.reduce((counts, session) => { counts[session.recordingCode] = (counts[session.recordingCode] || 0) + 1; return counts }, {})
+
+  function exportFiltered() {
+    if (!filteredSessions.length) { notify('There are no sessions matching the current filters.', 'error'); return }
+    const workbook = buildWorkbook(filteredSessions)
+    const output = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' })
+    downloadFile(`trusted_advisor_research_export_${new Date().toISOString().slice(0, 10)}.xlsx`, output, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    notify(`Exported ${filteredSessions.length} session${filteredSessions.length === 1 ? '' : 's'}.`)
+  }
+
+  const noteCount = filteredSessions.reduce((total, session) => total + session.notes.length, 0)
+  return <><section className="page-intro aggregate-intro"><div><div className="eyebrow">RESEARCHER WORKSPACE <span className="eyebrow-line" /></div><h1>Manage recordings.<br /><em>Review the shared record.</em></h1><p className="intro-copy">Add private recordings for assigned facilitators, review saved observations, and export the source notes for later analysis.</p></div><div className="intro-note"><div className="note-label">NO AUTOMATIC INTERPRETATION</div><p>Empty sessions remain visible. Note counts are not scores, rankings or proof of which communication signals matter.</p></div></section><ResearcherRecordingManager recordings={recordings} onChanged={loadData} notify={notify} /><section className="dashboard-toolbar"><div><div className="section-kicker">FILTER THE SHARED DATA</div><h2>{filteredSessions.length} session{filteredSessions.length === 1 ? '' : 's'} in view</h2></div><div className="dashboard-actions"><button className="button button-secondary" type="button" onClick={loadData}>Refresh</button><button className="button button-primary" type="button" onClick={exportFiltered}>Export Excel workbook <span>↓</span></button></div></section><section className="filter-row dashboard-filters"><label className="search-field"><span className="search-icon">⌕</span><input value={recordingFilter} onChange={(event) => setRecordingFilter(event.target.value)} placeholder="Filter by Recording ID" aria-label="Filter by Recording ID" /></label><label className="select-field"><span>Facilitator</span><select value={facilitatorFilter} onChange={(event) => setFacilitatorFilter(event.target.value)}><option value="">All facilitators</option>{facilitatorOptions.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label><label className="select-field"><span>Status</span><select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}><option value="all">All statuses</option><option value="draft">Draft</option><option value="completed">Completed</option></select></label></section><div className="guidance-strip"><span className="guidance-icon">i</span><span>Showing {filteredSessions.length} sessions and {noteCount} notes. A session with zero notes is retained and is not interpreted as a failed observation.</span></div>{error && <div className="alert alert-warning" role="alert"><span className="alert-icon">!</span>{error}</div>}{loading ? <div className="queue-empty"><h3>Loading shared sessions…</h3></div> : !filteredSessions.length ? <div className="queue-empty"><div className="queue-empty-icon">∴</div><h3>No saved sessions match these filters</h3><p>Sessions appear here after facilitators save them to Supabase.</p></div> : <section className="research-session-list">{filteredSessions.map((session) => <details className="research-session-card" key={session.id}><summary><div className="research-summary-main"><span className={`session-status-badge status-${session.status}`}>{SESSION_STATUS_LABELS[session.status]}</span><strong>{session.recordingCode}</strong><span>{session.facilitatorLabel}</span></div><div className="research-summary-meta"><span>{session.notes.length} note{session.notes.length === 1 ? '' : 's'}</span><span>{sameRecordingCounts[session.recordingCode]} facilitator{sameRecordingCounts[session.recordingCode] === 1 ? '' : 's'} on this recording</span><span>Updated {new Date(session.serverUpdatedAt).toLocaleString()}</span></div></summary><div className="research-session-body"><div className="research-session-meta"><div><span>Facilitator</span><strong>{session.facilitatorLabel}</strong></div><div><span>Video filename</span><strong>{session.videoFilename || 'Not provided'}</strong></div><div><span>Created</span><strong>{new Date(session.createdAt).toLocaleString()}</strong></div></div>{session.notes.length ? <div className="research-notes">{sortNotes(session.notes).map((note) => <div className="research-note-row" key={note.id}><span className="research-timestamp">{formatTime(note.timestampSeconds)}</span><p>{note.text}</p><span className="research-note-id">{note.id}</span></div>)}</div> : <div className="empty-session-note"><strong>0 notes saved</strong><span>This empty session is retained as data. It does not mean the facilitator failed to observe a behaviour.</span></div>}</div></details>)}</section>}{toast && <div className={`toast toast-${toast.tone}`} role="status" aria-live="polite">{toast.message}</div>}</>
+}
+
+function ResearcherRecordingManager({ recordings, onChanged, notify }) {
+  const [open, setOpen] = useState(false)
+  const [recordingCode, setRecordingCode] = useState('')
+  const [displayName, setDisplayName] = useState('')
+  const [file, setFile] = useState(null)
+  const [retryTarget, setRetryTarget] = useState(null)
+  const [progress, setProgress] = useState(0)
+  const [state, setState] = useState('idle')
+  const [error, setError] = useState('')
+  const fileInputRef = useRef(null)
+
+  function resetForm() {
+    setRecordingCode('')
+    setDisplayName('')
+    setFile(null)
+    setRetryTarget(null)
+    setProgress(0)
+    setState('idle')
+    setError('')
+    if (fileInputRef.current) fileInputRef.current.value = ''
+  }
+
+  async function submit(event) {
+    event.preventDefault()
+    const code = recordingCode.trim()
+    const name = displayName.trim()
+    if (!code || !name || !file) { setError('Enter a Recording ID, display name and video file.'); return }
+    setState('uploading')
+    setError('')
+    let created = retryTarget
+    let storagePath = retryTarget?.storage_path || ''
+    try {
+      if (!created) {
+        const { data, error: insertError } = await supabase.from('recordings').insert({ recording_code: code, display_name: name, video_status: 'pending' }).select('id,recording_code,display_name').single()
+        if (insertError) {
+          if (insertError.code === '23505') throw new Error('That Recording ID already exists. Choose a different ID; the existing video was not replaced.')
+          throw insertError
+        }
+        created = data
+      }
+      storagePath = storagePath || `recordings/${created.id}/${storageSafeName(file.name)}`
+      const { error: pendingError } = await supabase.from('recordings').update({ display_name: name, video_status: 'pending', upload_error: null }).eq('id', created.id)
+      if (pendingError) throw pendingError
+      const duration = await getVideoDuration(file)
+      await uploadToStorageWithProgress(file, storagePath, setProgress)
+      const { error: updateError } = await supabase.from('recordings').update({ display_name: name, storage_path: storagePath, original_filename: file.name, uploaded_at: new Date().toISOString(), video_duration_seconds: duration, video_status: 'ready', upload_error: null }).eq('id', created.id)
+      if (updateError) throw updateError
+      setState('success')
+      notify(`${code} is ready for assigned facilitators.`)
+      resetForm()
+      setOpen(false)
+      await onChanged()
+    } catch (uploadError) {
+      const message = notifyError(uploadError)
+      if (created?.id) {
+        await supabase.from('recordings').update({ video_status: 'failed', upload_error: message }).eq('id', created.id)
+        if (storagePath) await supabase.storage.from(VIDEO_BUCKET).remove([storagePath])
+        setRetryTarget({ id: created.id, recording_code: code, display_name: name, storage_path: storagePath })
+      }
+      setState('error')
+      setError(`${message} Retry this upload without creating another recording.`)
+      await onChanged()
+    }
+  }
+
+  return <section className="recording-manager"><div className="recording-manager-heading"><div><div className="section-kicker">VIDEO LIBRARY</div><h2>Recordings</h2></div><button className="button button-primary" type="button" onClick={() => { setOpen((current) => !current); setError('') }}>{open ? 'Close' : 'Add recording'} <span>{open ? '×' : '＋'}</span></button></div>{open && <form className="recording-upload-form" onSubmit={submit}><div className="recording-upload-fields"><label className="field-label">Recording ID<input value={recordingCode} onChange={(event) => setRecordingCode(event.target.value)} placeholder="e.g. TA-2026-014" disabled={state === 'uploading' || Boolean(retryTarget)} /></label><label className="field-label">Display name<input value={displayName} onChange={(event) => setDisplayName(event.target.value)} placeholder="Short name for the team" disabled={state === 'uploading'} /></label><label className="field-label">Video file<input ref={fileInputRef} type="file" accept="video/*" onChange={(event) => setFile(event.target.files?.[0] || null)} disabled={state === 'uploading'} /></label></div>{retryTarget && <div className="retry-note">Retrying the existing incomplete recording. It will not replace a ready video.</div>}{error && <div className="upload-error" role="alert">{error}</div>}{state === 'uploading' && <div className="upload-progress"><div><span>Uploading video…</span><strong>{progress}%</strong></div><div className="progress-track"><span style={{ width: `${progress}%` }} /></div></div>}<div className="recording-upload-actions"><span>Private storage · filename and duration are saved as metadata</span><button className="button button-primary" type="submit" disabled={state === 'uploading'}>{state === 'error' ? 'Retry upload' : 'Upload recording'} <span>↗</span></button></div></form>}<div className="recording-catalog">{recordings.length ? recordings.map((recording) => <div className="catalog-row" key={recording.id}><div><strong>{recording.recording_code}</strong><span>{recording.display_name || 'No display name'}{recording.original_filename ? ` · ${recording.original_filename}` : ''}</span></div><span className={`catalog-status catalog-${recording.video_status}`}>{recording.video_status === 'ready' ? 'Ready' : recording.video_status === 'failed' ? 'Upload failed' : 'Pending upload'}</span></div>) : <p className="catalog-empty">No recordings yet.</p>}</div></section>
+}
+
+export default App
+
+createRoot(document.getElementById('root')).render(<App />)
